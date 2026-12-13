@@ -24,6 +24,7 @@ function run(store, mode, fn) {
     const t = db.transaction(store, mode);
     const r = fn(t.objectStore(store));
     t.oncomplete = () => resolve(r && 'result' in r ? r.result : undefined);
+    t.onabort = () => reject(t.error || new Error('Storage transaction aborted'));
     t.onerror = () => reject(t.error);
   }));
 }
@@ -35,6 +36,14 @@ export const db = {
   del: (store, id) => run(store, 'readwrite', s => { s.delete(id); }),
   get: key => run('kv', 'readonly', s => s.get(key)),
   set: (key, val) => run('kv', 'readwrite', s => { s.put(val, key); }),
+  saveFeedback: (session, cards, mistakes) => open().then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORES, 'readwrite');
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => reject(transaction.error || new Error('Feedback could not be saved'));
+    transaction.objectStore('sessions').put(session);
+    for (const card of cards) transaction.objectStore('cards').put(card);
+    for (const mistake of mistakes) transaction.objectStore('mistakes').put(mistake);
+  })),
   wipe: () => Promise.all([...STORES, 'kv'].map(st => run(st, 'readwrite', s => { s.clear(); }))),
 };
 

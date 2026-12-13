@@ -1,14 +1,15 @@
 // زبان من — English OS. Open → see today's session → tap the orb → talk.
 import { db, uid, requestPersistence } from './db.js';
+import { assess, ITEMS } from './assessment.js';
 import { recommend } from './recommend.js';
-import { CHARACTERS, DOMAINS, LEVELS, scenarioById } from './content.js';
+import { CHARACTERS, DOMAINS, scenarioById } from './content.js';
 import { partnerSystem, kickoff, COACH_SYSTEM, transcriptText, parseCoach, parsePartner, prepSystem, parsePrep } from './prompts.js';
 import { newCard, review, dueCards, preview, RATINGS } from './cards.js';
 import * as voice from './voice.js';
 import * as api from './provider.js';
 import { createOrb } from './orb.js';
 
-const APP_VERSION = 'v3';
+const APP_VERSION = 'v5';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
@@ -19,6 +20,7 @@ async function load() {
   [S.sessions, S.cards, S.mistakes] = await Promise.all([db.all('sessions'), db.all('cards'), db.all('mistakes')]);
   S.settings = { ...S.settings, ...((await db.get('settings')) || {}) };
   S.days = (await db.get('days')) || [];
+  S.assessment = await db.get('assessment');
   api.setPass(S.settings.pass);
   api.setNaturalVoice(S.settings.natural);
 }
@@ -51,7 +53,7 @@ const orbSize = (k = 1) => Math.round(Math.min(220, window.innerWidth * 0.52, wi
 // ---------- Home
 function home() {
   stopSession();
-  const rec = recommend({ sessions: S.sessions, mistakes: S.mistakes, cards: S.cards, skip: S.skip });
+  const rec = recommend({ sessions: S.sessions, mistakes: S.mistakes, cards: S.cards, assessment: S.assessment, skip: S.skip });
   S.rec = rec;
   const due = dueCards(S.cards).length;
   const n = streak();
@@ -63,7 +65,9 @@ function home() {
     <p class="hint">Touch to start talking</p>
     <h1>${before}${name ? `<em>${esc(name)}</em>` : ''}</h1>
     <p class="meta">${esc(rec.line)} · ${S.settings.minutes} minutes${rec.mode === 'listen' ? ' · listen first' : ''}</p>
-    <p class="why">${esc(rec.why)}</p>
+    <p class="why">${esc(rec.goal)}</p>
+    <p class="small muted">${esc(rec.why)}${rec.focus ? ` Practice focus: ${esc(rec.focus)}.` : ''}</p>
+    ${S.assessment ? '' : '<button class="pill" id="assessment">Check your starting level</button>'}
     <div class="chips" role="group" aria-label="Session length">
       ${[5, 15, 30].map(m => `<button class="chip" data-min="${m}" aria-pressed="${S.settings.minutes === m}">${m} min</button>`).join('')}
     </div>
@@ -78,6 +82,7 @@ function home() {
   $('#orb').onclick = () => { voice.unlock(); startSession(rec); };
   app.querySelectorAll('.chip').forEach(b => b.onclick = () => { S.settings.minutes = +b.dataset.min; saveSettings(); home(); });
   $('#prep').onclick = () => prepView(rec);
+  if ($('#assessment')) $('#assessment').onclick = () => assessmentView();
   $('#another').onclick = () => { S.skip.push(rec.scenario); if (S.skip.length > 12) S.skip = []; home(); };
   app.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
 }
@@ -86,6 +91,38 @@ function splitTitle(title, name) {
   return i > 0 && i + name.length === title.length ? [esc(title.slice(0, i)), name] : [esc(title), ''];
 }
 const go = v => ({ home, review: reviewView, progress: progressView, style: styleView, settings: settingsView }[v] || home)();
+
+function assessmentView(answers = []) {
+  const item = ITEMS[answers.length];
+  app.innerHTML = `<section class="screen">
+    <div class="top"><button id="back">‹ Back</button><span>${answers.length + 1} / ${ITEMS.length}</span></div>
+    <h2>Starting check</h2>
+    <p class="small">Reading and language choices guide practice difficulty.</p>
+    <p class="card">${esc(item.prompt)}</p>
+    <div class="section">${item.options.map((text, i) => `<p><button class="pill wide" data-option="${i}">${esc(text)}</button></p>`).join('')}</div>
+    <p class="err" id="assessmentError" role="alert" hidden></p>
+  </section>`;
+  $('#back').onclick = home;
+  const options = app.querySelectorAll('[data-option]');
+  options.forEach(button => button.onclick = async () => {
+    const next = [...answers, Number(button.dataset.option)];
+    if (next.length < ITEMS.length) return assessmentView(next);
+    options.forEach(option => { option.disabled = true; });
+    const result = { ...assess(next), at: new Date().toISOString() };
+    try { await db.set('assessment', result); }
+    catch {
+      const error = $('#assessmentError');
+      if (error) {
+        error.textContent = 'Could not save your result. Choose your answer again to retry.';
+        error.hidden = false;
+        options.forEach(option => { option.disabled = false; });
+      }
+      return;
+    }
+    S.assessment = result;
+    if ($('#assessmentError')) progressView();
+  });
+}
 
 // ---------- Session
 let SES = null;
@@ -103,7 +140,7 @@ async function startSession(rec) {
   const sc = scenarioById(rec.scenario), ch = CHARACTERS[sc.who];
   SES = {
     rec: null, ended: false, busy: false, turns: [], started: Date.now(), scenario: sc, ch,
-    level: rec.level, minutes: S.settings.minutes, system: partnerSystem({ scenario: sc.id, level: rec.level, style: S.settings.style, minutes: S.settings.minutes }),
+    level: rec.level, minutes: S.settings.minutes, system: partnerSystem({ scenario: sc.id, level: rec.level, style: S.settings.style, minutes: S.settings.minutes, focus: rec.focus }),
   };
   app.innerHTML = `
   <section class="screen session">
@@ -251,17 +288,31 @@ async function finish() {
   app.innerHTML = `<section class="screen center"><div class="top"><span>${esc(ch.name)}</span><span></span></div>
     <div class="orb-wrap" id="orb"></div><p class="hint">Your coach is reading the conversation…</p></section>`;
   mountOrb($('#orb'), 160).set('think');
-  let coach = null, err = '';
-  try { coach = parseCoach((await api.coach({ system: COACH_SYSTEM, transcript: transcriptText(turns, ch.name) })).json); }
-  catch (e) { err = e.message; }
   const now = new Date();
-  const ses = { id: uid(), at: now.toISOString(), domain: sc.domain, scenario: sc.id, character: ch.id, mode: sc.mode, level, minutes, turns, coach, scores: coach && coach.scores, feedback: null, demo: api.isDemo() };
+  const ses = { id: uid(), at: now.toISOString(), domain: sc.domain, scenario: sc.id, character: ch.id, mode: sc.mode, level, minutes, turns, coach: null, scores: null, feedback: null, demo: api.isDemo() };
   if (!ses.demo) {
-    await db.put('sessions', ses); S.sessions.push(ses);
-    if (coach) await saveFindings(ses, coach, now);
+    while (true) {
+      try { await db.put('sessions', ses); break; }
+      catch {
+        const retry = await new Promise(resolve => {
+          app.innerHTML = '<section class="screen"><p class="err">Could not save your conversation.</p><button class="pill" id="retry">Retry save</button><button class="pill" id="discard">Return to Today</button></section>';
+          $('#retry').onclick = () => resolve(true);
+          $('#discard').onclick = () => resolve(false);
+        });
+        if (!retry) return home();
+      }
+    }
+    S.sessions.push(ses);
   }
-  await markDay();
-  summary(ses, err);
+  let error = '';
+  try {
+    const coach = parseCoach((await api.coach({ system: COACH_SYSTEM, transcript: transcriptText(turns, ch.name) })).json);
+    if (!coach) throw new Error('The coach returned incomplete feedback.');
+    if (!ses.demo) await saveFindings(ses, coach, now);
+    Object.assign(ses, { coach, scores: coach.scores });
+  } catch (e) { error = e.message; }
+  if (!ses.demo) await markDay().catch(() => {});
+  summary(ses, error);
 }
 
 async function saveFindings(ses, coach, now) {
@@ -269,12 +320,14 @@ async function saveFindings(ses, coach, now) {
   for (const f of coach.findings) {
     cards.push(newCard({ id: uid(), kind: 'fix', front: f.said, back: f.better, note: f.why, fa: f.fa, domain: ses.domain, source: ses.id, now }));
     const key = (f.key || f.better).toLowerCase();
-    const old = S.mistakes.find(m => m.key === key);
-    mistakes.push(old ? { ...old, count: old.count + 1, open: true, last: now.toISOString() } : { id: uid(), key, word: f.key || f.better, domain: ses.domain, said: f.said, better: f.better, count: 1, open: true, last: now.toISOString() });
+    if (mistakes.some(m => m.key === key)) continue;
+    const old = S.mistakes.find(m => m.key === key && m.domain === ses.domain);
+    mistakes.push({ id: old?.id || uid(), key, word: f.key || f.better, domain: ses.domain,
+      said: f.said, better: f.better, count: (old?.count || 0) + 1, open: true, last: now.toISOString() });
   }
   for (const w of coach.words) cards.push(newCard({ id: uid(), kind: 'word', front: w.meaning, back: w.word, note: w.example, fa: w.fa, domain: ses.domain, source: ses.id, now }));
-  await db.putMany('cards', cards); S.cards.push(...cards);
-  await db.putMany('mistakes', mistakes);
+  await db.saveFeedback({ ...ses, coach, scores: coach.scores }, cards, mistakes);
+  S.cards.push(...cards);
   for (const m of mistakes) { const i = S.mistakes.findIndex(x => x.id === m.id); i >= 0 ? (S.mistakes[i] = m) : S.mistakes.push(m); }
 }
 
@@ -290,12 +343,12 @@ function summary(ses, err) {
   app.innerHTML = `
   <section class="screen">
     <div class="top"><span>${esc(CHARACTERS[ses.character].name)} · done</span><span>${ses.demo ? '<span class="badge">Demo</span>' : ''}</span></div>
-    <h2 style="margin-top:18px">${c ? esc(c.summary) : 'Session saved.'}</h2>
-    ${err ? `<p class="err" style="text-align:left">${esc(err)} Your conversation is saved; feedback could not be made this time.</p>` : ''}
+    <h2 style="margin-top:18px">${c ? esc(c.summary) : (ses.demo ? 'Demo session ended.' : 'Session saved.')}</h2>
+    ${err ? `<p class="err" style="text-align:left">${esc(err)} ${ses.demo ? '' : 'Your conversation is saved.'}</p>` : ''}
     ${c ? `<div class="scores">${['fluency', 'accuracy', 'vocab'].map(k => `<div class="score"><b>${c.scores[k]}</b><span>${k === 'vocab' ? 'Vocabulary' : k[0].toUpperCase() + k.slice(1)}</span></div>`).join('')}</div>` : ''}
     ${c && c.findings.length ? `<div class="section"><p class="label">Say it better</p>${c.findings.map(f => `<div class="card"><p class="said">${esc(f.said)}</p><p class="better">${esc(f.better)}</p><p class="small">${esc(f.why)}</p>${faBlock(f.fa)}</div>`).join('')}</div>` : ''}
     ${c && c.words.length ? `<div class="section"><p class="label">Words you needed</p>${c.words.map(w => `<div class="card"><p class="better">${esc(w.word)}</p><p class="small">${esc(w.meaning)}</p><p class="small muted">“${esc(w.example)}”</p>${faBlock(w.fa)}</div>`).join('')}</div>` : ''}
-    ${c ? `<p class="small muted" style="margin-top:14px">${c.findings.length + c.words.length} cards added to your review.</p>` : ''}
+    ${c ? `<p class="small muted" style="margin-top:14px">${ses.demo ? 'Try sample review cards below.' : `${c.findings.length + c.words.length} cards added to your review.`}</p>` : ''}
     <div class="section"><p class="label">How was this session?</p><div class="feedback">
       ${[['easier', 'Too hard'], ['same', 'Just right'], ['harder', 'Too easy'], ['other', 'Different style']].map(([k, l]) => `<button class="chip" data-fb="${k}" aria-pressed="false">${l}</button>`).join('')}
     </div></div>
@@ -405,13 +458,14 @@ async function prepView(rec) {
 function progressView() {
   stopSession();
   const real = S.sessions.filter(s => !s.demo).sort((a, b) => new Date(b.at) - new Date(a.at));
-  const lvl = recommend({ sessions: S.sessions }).level;
+  const lvl = recommend({ sessions: real, assessment: S.assessment }).level;
   const learned = S.cards.filter(c => c.srs && c.srs.state === 2).length;
   const byDomain = DOMAINS.filter(d => d.active).map(d => ({ d, n: real.filter(s => s.domain === d.id).length }));
   app.innerHTML = `<section class="screen">
     <div class="top"><button id="back">‹ Back</button><span>${streak()} day streak</span></div>
-    <h2 style="margin-top:18px">Speaking at about <em style="font-style:normal;color:var(--gold)">${LEVELS[lvl - 1].cefr}</em></h2>
-    <div class="scores"><div class="score"><b>${real.length}</b><span>Sessions</span></div><div class="score"><b>${S.cards.length}</b><span>Cards</span></div><div class="score"><b>${learned}</b><span>Learned</span></div></div>
+    <h2 style="margin-top:18px">Practice difficulty ${lvl} / 5</h2>
+    <p class="small">${S.assessment ? `Starting check: ${S.assessment.correct} / ${ITEMS.length} correct. ${S.assessment.gaps.length ? `Topics to practice: ${esc(S.assessment.gaps.join(', '))}.` : ''}` : 'Complete the starting check for a reading and language baseline.'}</p>
+    <div class="scores"><div class="score"><b>${real.length}</b><span>Sessions</span></div><div class="score"><b>${S.cards.length}</b><span>Cards</span></div><div class="score"><b>${learned}</b><span>In spaced review</span></div></div>
     <div class="section"><p class="label">Practice by area</p>${byDomain.map(x => `<div class="list-row"><span>${esc(x.d.name)}</span><span class="muted">${x.n}</span></div>`).join('')}</div>
     <div class="section"><p class="label">Recent sessions</p>${real.slice(0, 12).map(s => `<div class="list-row"><span>${esc(scenarioById(s.scenario)?.title || s.scenario)}<br><span class="small muted">${new Date(s.at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span></span><span class="muted">${s.scores ? Math.round((s.scores.fluency + s.scores.accuracy + s.scores.vocab) / 3 * 10) / 10 : '–'}</span></div>`).join('') || '<p class="muted small">Nothing yet.</p>'}</div>
   </section>`;

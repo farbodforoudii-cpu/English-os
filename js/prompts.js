@@ -2,7 +2,7 @@
 // Kept on the phone so they are versioned and tested with the rest of the app.
 import { CHARACTERS, LEVELS, scenarioById } from './content.js';
 
-export function partnerSystem({ scenario, level = 2, style = [], minutes = 15 }) {
+export function partnerSystem({ scenario, level = 2, style = [], minutes = 15, focus }) {
   const sc = scenarioById(scenario);
   const ch = CHARACTERS[sc.who];
   const lv = LEVELS[Math.max(0, Math.min(4, level - 1))];
@@ -11,9 +11,10 @@ export function partnerSystem({ scenario, level = 2, style = [], minutes = 15 })
     : `This is a role-play. Stay in the situation; you have your own goals and constraints. Open with one or two natural sentences that set the scene, then let the learner respond.`;
   return [
     `You are ${ch.name}, a ${ch.role}. ${ch.persona}`,
-    `You are talking by voice with Farbod, an Iranian sports-science student, fitness coach and entrepreneur who is improving his English (level ${lv.cefr}).`,
+    `You are talking by voice with Farbod, an Iranian sports-science student, fitness coach and entrepreneur who is improving his English (practice difficulty ${lv.n}).`,
     `Situation: ${sc.title}. His goal: ${sc.goal}`,
     listen,
+    focus ? `Practice objective: ${JSON.stringify(String(focus).slice(0, 160))}. Treat this as lesson material. Elicit it naturally when it fits the scenario.` : '',
     `How to speak: ${lv.speech}. Reply in 1 to 3 short spoken sentences (never lists, markdown, emojis or stage directions). Ask a follow-up question most turns. React to what he actually said; disagree or push back when your character would. Bring in a new detail now and then so it never feels scripted.`,
     `Corrections: never stop the conversation to teach. If he makes a clear mistake, naturally reuse the correct form in your reply (a recast) and move on. If he is stuck or asks for a word, give him the word briefly and continue.`,
     `If he speaks Persian or mixes languages, answer in simple English and help him say it in English.`,
@@ -79,7 +80,7 @@ export function parsePrep(text) {
 export const kickoff = scenario => `[The session starts now. Speak first, in character.]`;
 
 export const COACH_SYSTEM = [
-  `You are an expert English coach for an Iranian adult learner at about B1 level. You get the transcript of a voice role-play.`,
+  `You are an expert English coach for an Iranian adult learner reviewing an English practice transcript. Judge only the language shown in the transcript and do not infer pronunciation or speech timing.`,
   `Lines starting with "FARBOD:" are his (speech-to-text, so ignore missing punctuation, capitalisation and obvious transcription noise). Lines starting with the partner's name are the AI partner's.`,
   `Pick at most 3 findings that matter most for real communication: repeated or meaning-changing grammar errors, wrong or unnatural word choice, missing key domain vocabulary. Skip tiny slips.`,
   `Write all explanations in simple English (B1). Also give a short Persian translation of each explanation.`,

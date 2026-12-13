@@ -58,7 +58,8 @@ function why(top, mistakeWord) {
 }
 
 // skip: scenario ids to avoid (e.g. after "choose another").
-export function recommend({ sessions = [], mistakes = [], cards = [], now = new Date(), skip = [] } = {}) {
+export function recommend({ sessions = [], mistakes = [], cards = [], assessment = null, now = new Date(), skip = [] } = {}) {
+  sessions = sessions.filter(s => !s.demo);
   const ranked = scoreDomains({ sessions, mistakes, cards, now });
   const mode = pickMode(sessions);
   const used = id => {
@@ -74,11 +75,13 @@ export function recommend({ sessions = [], mistakes = [], cards = [], now = new 
     const seed = Math.floor(now.getTime() / DAY);
     pool.sort((a, b) => used(a.id) - used(b.id) || ((hash(a.id) + seed) % 7) - ((hash(b.id) + seed) % 7));
     const sc = pool[0];
-    const m = mistakes.find(x => x.domain === top.domain && x.open && x.word);
+    const m = mistakes.filter(x => x.domain === top.domain && x.open && x.word)
+      .sort((a, b) => (b.count || 1) - (a.count || 1))[0];
+    const focus = m ? (m.better || m.word) : assessment?.gaps?.[0];
     return {
       scenario: sc.id, domain: sc.domain, mode: sc.mode, character: sc.who,
       title: sc.title, goal: sc.goal, line: CHARACTERS[sc.who].line,
-      level: nextLevel(sessions),
+      level: nextLevel(sessions, assessment?.level ?? 2), focus,
       why: why(top, m && m.word),
     };
   }
