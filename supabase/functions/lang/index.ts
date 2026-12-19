@@ -1,6 +1,7 @@
+import { readRequest, RequestError } from './limits.mjs';
 // English OS voice proxy. Keys stay here (Supabase secrets), never in the app.
 // Free providers only: Groq Whisper (speech → text), Gemini Flash (replies, coach), Gemini TTS (text → speech),
-// with Groq's open model as the fallback for replies. Audio is never stored.
+// The app does not store recorded audio. Provider data handling depends on configuration and terms.
 //
 // Secrets: LANG_PASS (the app's pass, typed once on the phone), GROQ_API_KEY, GEMINI_API_KEY.
 // Optional: GEMINI_MODEL, GEMINI_TTS_MODEL, GROQ_MODEL, GROQ_STT_MODEL.
@@ -46,6 +47,11 @@ function bytesToB64(u: Uint8Array) {
 
 type Msg = { role: 'user' | 'model'; text: string };
 
+function requireSuccess(response: Response, provider: string) {
+  if (response.status === 429) throw new RequestError(429, 'AI quota reached. Try later or use offline practice.');
+  if (!response.ok) throw new Error(`${provider} HTTP ${response.status}`);
+}
+
 // ---- speech → text (Groq Whisper)
 async function stt(audio: string, mime: string): Promise<string> {
   const ext = mime.includes('mp4') || mime.includes('m4a') || mime.includes('aac') ? 'm4a' : mime.includes('ogg') ? 'ogg' : mime.includes('wav') ? 'wav' : 'webm';
@@ -55,7 +61,7 @@ async function stt(audio: string, mime: string): Promise<string> {
   fd.append('language', 'en');
   fd.append('response_format', 'json');
   const r = await fetchT(`${GROQ}/audio/transcriptions`, { method: 'POST', headers: { Authorization: `Bearer ${env('GROQ_API_KEY')}` }, body: fd }, 20000);
-  if (!r.ok) throw new Error(`stt ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  requireSuccess(r, 'stt');
   return String((await r.json()).text || '').trim();
 }
 
@@ -69,7 +75,7 @@ async function geminiChat(system: string, messages: Msg[], json: boolean, maxTok
   const r = await fetchT(`${GEMINI}/${M.chat()}:generateContent`, {
     method: 'POST', headers: { 'x-goog-api-key': env('GEMINI_API_KEY'), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }, ms);
-  if (!r.ok) throw new Error(`gemini ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  requireSuccess(r, 'gemini');
   const d = await r.json();
   const text = (d.candidates?.[0]?.content?.parts || []).map((p: { text?: string }) => p.text || '').join('').trim();
   if (!text) throw new Error('gemini empty');
@@ -87,7 +93,7 @@ async function groqChat(system: string, messages: Msg[], json: boolean, maxToken
       ...(M.groq().includes('gpt-oss') ? { reasoning_effort: 'low' } : {}),
     }),
   }, ms);
-  if (!r.ok) throw new Error(`groq ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  requireSuccess(r, 'groq');
   const text = String((await r.json()).choices?.[0]?.message?.content || '').trim();
   if (!text) throw new Error('groq empty');
   return text;
@@ -97,15 +103,11 @@ async function groqChat(system: string, messages: Msg[], json: boolean, maxToken
 type Opts = { json?: boolean; maxTokens?: number; temp?: number; order?: ('groq' | 'gemini')[]; ms?: number };
 async function chat(system: string, messages: Msg[], o: Opts = {}) {
   const json = !!o.json, maxTokens = o.maxTokens || 1024, temp = o.temp ?? (json ? 0.3 : 0.9), ms = o.ms || 15000;
-  const errors: string[] = [];
-  for (const p of o.order || ['groq', 'gemini']) {
-    const t = Date.now();
-    try {
-      if (p === 'gemini' && env('GEMINI_API_KEY')) return { text: await geminiChat(system, messages, json, maxTokens, temp, ms), provider: 'gemini', ms: Date.now() - t };
-      if (p === 'groq' && env('GROQ_API_KEY')) return { text: await groqChat(system, messages, json, maxTokens, temp, ms), provider: 'groq', ms: Date.now() - t };
-    } catch (e) { errors.push(String(e)); console.log(JSON.stringify({ fail: p, ms: Date.now() - t, err: String(e).slice(0, 200) })); }
-  }
-  throw new Error(errors.join(' | ') || 'no chat provider configured');
+  const provider = (o.order || ['groq', 'gemini']).find(p => env(p === 'groq' ? 'GROQ_API_KEY' : 'GEMINI_API_KEY'));
+  if (!provider) throw new Error('No chat provider configured');
+  const t = Date.now();
+  const complete = provider === 'groq' ? groqChat : geminiChat;
+  return { text: await complete(system, messages, json, maxTokens, temp, ms), provider, ms: Date.now() - t };
 }
 
 // ---- text → speech (Gemini TTS). Returns WAV base64, or null so the phone uses its own voice.
@@ -159,10 +161,9 @@ Deno.serve(async req => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
   if (req.method !== 'POST') return out(405, { error: 'POST only' });
   if (!same(req.headers.get('x-lang-pass') || '', env('LANG_PASS'))) return out(403, { error: 'bad pass' });
-  let j: Record<string, any>;
-  try { j = await req.json(); } catch { return out(400, { error: 'bad body' }); }
   const t0 = Date.now();
   try {
+    const j = await readRequest(req);
     switch (j.action) {
       case 'ping':
         return out(200, { ok: true, stt: !!env('GROQ_API_KEY'), gemini: !!env('GEMINI_API_KEY'), groq: !!env('GROQ_API_KEY') });
@@ -171,7 +172,7 @@ Deno.serve(async req => {
         const you = j.audio ? await stt(j.audio, String(j.mime || 'audio/mp4')) : String(j.text || '').trim();
         const sttMs = Date.now() - t0;
         if (!you) return out(200, { you: '', reply: '', audio: null, empty: true });
-        const messages: Msg[] = [...(j.messages || []), { role: 'user', text: you }];
+        const messages: Msg[] = [...(j.messages || []), { role: 'user', text: you.slice(0, 1600) }];
         const r = await partner(j, messages);
         const t1 = Date.now();
         const audio = j.speak === false ? null : await tts(r.reply, String(j.voice || ''));
@@ -187,7 +188,7 @@ Deno.serve(async req => {
         return out(200, { reply: r.reply, raw: r.raw, audio, provider: r.provider, ms: Date.now() - t0 });
       }
       case 'coach': {
-        const r = await chat(String(j.system || ''), [{ role: 'user', text: String(j.transcript || '') }], { json: true, maxTokens: 8192, order: ['gemini', 'groq'], ms: 30000 });
+        const r = await chat(String(j.system || ''), [{ role: 'user', text: String(j.transcript || '') }], { json: true, maxTokens: 3072, order: ['gemini', 'groq'], ms: 30000 });
         console.log(JSON.stringify({ a: 'coach', llm: r.ms, by: r.provider, total: Date.now() - t0 }));
         return out(200, { json: r.text, provider: r.provider, ms: Date.now() - t0 });
       }
@@ -197,6 +198,7 @@ Deno.serve(async req => {
         return out(400, { error: 'unknown action' });
     }
   } catch (e) {
-    return out(502, { error: String(e).slice(0, 400) });
+    if (e instanceof RequestError) return out(e.status, { error: e.message });
+    return out(502, { error: 'AI is unavailable. Try later or use offline practice.' });
   }
 });

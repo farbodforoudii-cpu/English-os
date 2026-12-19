@@ -6,7 +6,7 @@ import { SCENARIOS } from '../js/content.js';
 test('every scenario builds a partner prompt with level, recast rule and style', () => {
   for (const s of SCENARIOS) {
     const p = partnerSystem({ scenario: s.id, level: 2, style: ['More business idioms'] });
-    assert.match(p, /B1/);
+    assert.match(p, /practice difficulty 2/);
     assert.match(p, /recast/);
     assert.match(p, /More business idioms/);
     assert.match(p, s.mode === 'listen' ? /listening session/ : /role-play/);
