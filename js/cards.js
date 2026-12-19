@@ -16,7 +16,11 @@ export function newCard({ id, kind, front, back, note = '', fa = '', domain, sou
 
 export function review(card, rating, now = new Date()) {
   const { card: next } = f.next(fromJSON(card.srs), now, rating);
-  return { ...card, srs: toJSON(next), due: next.due.toISOString(), last: now.toISOString() };
+  const delayed = card.last && Date.parse(card.due) <= now.getTime() &&
+    now.getTime() - Date.parse(card.last) >= 86400000;
+  const recall = card.recall || { attempts: 0, recalled: 0 };
+  return { ...card, recall: delayed ? { attempts: recall.attempts + 1,
+    recalled: recall.recalled + Number(rating >= Rating.Good) } : card.recall, srs: toJSON(next), due: next.due.toISOString(), last: now.toISOString() };
 }
 
 export const dueCards = (cards, now = new Date()) => cards.filter(c => new Date(c.due) <= now).sort((a, b) => new Date(a.due) - new Date(b.due));

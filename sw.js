@@ -1,8 +1,8 @@
 // Offline-first service worker: the app shell is cached; bump VERSION on every release.
-const VERSION = 'english-os-v5';
+const VERSION = 'english-os-v6';
 const SHELL = [
   './', 'index.html', 'app.css', 'manifest.webmanifest',
-  'js/app.js', 'js/assessment.js', 'js/db.js', 'js/recommend.js', 'js/content.js', 'js/prompts.js', 'js/cards.js', 'js/voice.js', 'js/provider.js', 'js/orb.js', 'js/config.js',
+  'js/app.js', 'js/assessment.js', 'js/backup.js', 'js/curriculum.js', 'js/db.js', 'js/recommend.js', 'js/content.js', 'js/prompts.js', 'js/cards.js', 'js/voice.js', 'js/provider.js', 'js/orb.js', 'js/config.js',
   'vendor/ts-fsrs.min.mjs',
   'fonts/fraunces-latin-400-normal.woff2', 'fonts/fraunces-latin-600-normal.woff2', 'fonts/dm-sans-latin-400-normal.woff2',
   'fonts/dm-sans-latin-500-normal.woff2', 'fonts/dm-sans-latin-700-normal.woff2', 'fonts/Vazirmatn.woff2',

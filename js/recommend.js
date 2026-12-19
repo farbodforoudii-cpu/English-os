@@ -7,7 +7,7 @@ const days = (from, to) => (from ? Math.max(0, (to - new Date(from)) / DAY) : 14
 
 // sessions: [{ at, domain, scenario, mode, feedback?: 'easier'|'same'|'harder'|'other', scores?: {fluency, accuracy, vocab} }]
 // mistakes: [{ domain, open: bool }]  cards: [{ domain, due }]
-export function scoreDomains({ sessions = [], mistakes = [], cards = [], now = new Date() }) {
+export function scoreDomains({ sessions = [], mistakes = [], cards = [], goal, now = new Date() }) {
   const recent = [...sessions].sort((a, b) => new Date(b.at) - new Date(a.at));
   return DOMAINS.filter(d => d.active).map(d => {
     const last = recent.find(s => s.domain === d.id);
@@ -16,7 +16,7 @@ export function scoreDomains({ sessions = [], mistakes = [], cards = [], now = n
     const due = cards.filter(c => c.domain === d.id && new Date(c.due) <= now).length;
     // Fatigue: the last two sessions were already this domain.
     const tired = recent.slice(0, 2).length === 2 && recent.slice(0, 2).every(s => s.domain === d.id);
-    const parts = { gap, open: Math.min(open, 6) * 0.5, due: Math.min(due, 10) * 0.2, base: d.base, tired: tired ? -3 : 0 };
+    const parts = { gap, open: Math.min(open, 6) * 0.5, due: Math.min(due, 10) * 0.2, base: d.base + (d.id === goal ? 1.5 : 0), tired: tired ? -3 : 0 };
     const score = parts.gap + parts.open + parts.due + parts.base + parts.tired;
     return { domain: d.id, score, parts, open, due, gap: last ? Math.floor(days(last.at, now)) : null };
   }).sort((a, b) => b.score - a.score);
@@ -58,9 +58,9 @@ function why(top, mistakeWord) {
 }
 
 // skip: scenario ids to avoid (e.g. after "choose another").
-export function recommend({ sessions = [], mistakes = [], cards = [], assessment = null, now = new Date(), skip = [] } = {}) {
-  sessions = sessions.filter(s => !s.demo);
-  const ranked = scoreDomains({ sessions, mistakes, cards, now });
+export function recommend({ sessions = [], mistakes = [], cards = [], assessment = null, goal, now = new Date(), skip = [] } = {}) {
+  sessions = sessions.filter(s => !s.demo).sort((a, b) => new Date(a.at) - new Date(b.at));
+  const ranked = scoreDomains({ sessions, mistakes, cards, goal, now });
   const mode = pickMode(sessions);
   const used = id => {
     const s = [...sessions].reverse().find(x => x.scenario === id);

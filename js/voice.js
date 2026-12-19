@@ -5,12 +5,14 @@ let ctx = null, stream = null, micNode = null, micAnalyser = null, outAnalyser =
 
 export function unlock() {
   if (!ctx) {
-    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return null;
+    ctx = new Audio();
     outAnalyser = ctx.createAnalyser();
     outAnalyser.fftSize = 512;
     outAnalyser.connect(ctx.destination);
   }
-  if (ctx.state === 'suspended') ctx.resume();
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
   // A silent buffer finishes the unlock on older iOS.
   const b = ctx.createBufferSource(); b.buffer = ctx.createBuffer(1, 1, 22050); b.connect(ctx.destination); b.start(0);
   return ctx;
@@ -28,8 +30,8 @@ export const outLevel = () => (outAnalyser && current ? Math.min(1, rms(outAnaly
 export async function openMic() {
   if (stream) return;
   if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error('This browser cannot record audio.');
+  if (!unlock()) throw new Error('Audio is unavailable in this browser.');
   stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  unlock();
   micNode = ctx.createMediaStreamSource(stream);
   micAnalyser = ctx.createAnalyser();
   micAnalyser.fftSize = 1024;
@@ -77,7 +79,7 @@ export function record({ maxMs = 45000, silenceMs = 1300, waitMs = 9000, onSpeec
 
 // Plays a WAV (base64). Resolves when finished or stopped.
 export async function play(b64) {
-  unlock();
+  if (!unlock()) throw new Error('Audio is unavailable in this browser.');
   stopPlayback();
   const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
   const buf = await ctx.decodeAudioData(bytes.buffer);
@@ -92,24 +94,35 @@ export async function play(b64) {
 }
 
 // The phone's own voice: used offline, in demo mode, and when the server sends no audio.
-let utter = null;
+let finishUtterance = null;
 export function speak(text, { rate = 0.95 } = {}) {
   return new Promise(resolve => {
-    if (!('speechSynthesis' in window) || !text) return resolve();
-    speechSynthesis.cancel();
+    if (!window.speechSynthesis || !text) return resolve(false);
+    stopPlayback();
     const u = new SpeechSynthesisUtterance(text);
     const voices = speechSynthesis.getVoices().filter(v => /^en[-_](US|GB|CA|AU)/i.test(v.lang));
     u.voice = voices.find(v => /premium|enhanced|natural/i.test(v.name)) || voices.find(v => /samantha|daniel|karen|moira/i.test(v.name)) || voices[0] || null;
     u.lang = (u.voice && u.voice.lang) || 'en-US';
     u.rate = rate;
-    u.onend = u.onerror = () => { if (utter === u) utter = null; resolve(); };
-    utter = u;
-    speechSynthesis.speak(u);
+    function finish(played) {
+      clearTimeout(timer);
+      if (finishUtterance === finish) finishUtterance = null;
+      resolve(played);
+    }
+    const timer = setTimeout(() => {
+      finish(false);
+      speechSynthesis.cancel();
+    }, 20000);
+    u.onend = () => finish(true);
+    u.onerror = () => finish(false);
+    finishUtterance = finish;
+    try { speechSynthesis.speak(u); }
+    catch { finish(false); }
   });
 }
-export const isSpeaking = () => !!current || !!utter;
+export const isSpeaking = () => !!current || !!finishUtterance;
 
 export function stopPlayback() {
   if (current) { try { current.stop(); } catch { /* already ended */ } current = null; }
-  if (utter) { speechSynthesis.cancel(); utter = null; }
+  if (finishUtterance) { finishUtterance(false); speechSynthesis.cancel(); }
 }

@@ -1,7 +1,8 @@
+import { DATA_STORES, PORTABLE_KEYS } from './backup.js';
 // IndexedDB wrapper. Everything the app knows lives on this device; sync (later, optional) only copies it.
 const DB_NAME = 'english-os';
 const VERSION = 1;
-const STORES = ['sessions', 'cards', 'mistakes'];
+const STORES = DATA_STORES;
 
 let dbp = null;
 function open() {
@@ -29,6 +30,53 @@ function run(store, mode, fn) {
   }));
 }
 
+function transaction(stores, mode, work) {
+  return open().then(database => new Promise((resolve, reject) => {
+    const tx = database.transaction(stores, mode);
+    let failure;
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(failure || tx.error || new Error('Storage transaction aborted'));
+    work(tx, error => { failure = error; tx.abort(); });
+  }));
+}
+
+export async function exportLearning() {
+  const backup = { format: 'english-os', version: 1, records: {}, learning: {} };
+  await transaction([...STORES, 'kv'], 'readonly', tx => {
+    for (const name of STORES) {
+      const request = tx.objectStore(name).getAll();
+      request.onsuccess = () => { backup.records[name] = request.result; };
+    }
+    for (const key of PORTABLE_KEYS) {
+      const request = tx.objectStore('kv').get(key);
+      request.onsuccess = () => { if (request.result !== undefined) backup.learning[key] = request.result; };
+    }
+  });
+  return backup;
+}
+
+export function restoreLearning(backup) {
+  return transaction([...STORES, 'kv'], 'readwrite', (tx, abort) => {
+    function add(store, key, value) {
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (request.result === undefined) {
+          if (store.keyPath) store.add(value);
+          else store.add(value, key);
+        } else if (JSON.stringify(request.result) !== JSON.stringify(value)) {
+          abort(new Error('The backup conflicts with learning data on this device. Restore it into an empty browser profile.'));
+        }
+      };
+    }
+    for (const name of STORES) {
+      const store = tx.objectStore(name);
+      for (const record of backup.records[name]) add(store, record.id, record);
+    }
+    const kv = tx.objectStore('kv');
+    for (const [key, value] of Object.entries(backup.learning)) add(kv, key, value);
+  });
+}
+
 export const db = {
   all: store => run(store, 'readonly', s => s.getAll()),
   put: (store, rec) => run(store, 'readwrite', s => { s.put(rec); }),
@@ -36,6 +84,12 @@ export const db = {
   del: (store, id) => run(store, 'readwrite', s => { s.delete(id); }),
   get: key => run('kv', 'readonly', s => s.get(key)),
   set: (key, val) => run('kv', 'readwrite', s => { s.put(val, key); }),
+  finishSession: session => transaction(['sessions', 'kv'], 'readwrite', tx => {
+    tx.objectStore('sessions').put(session);
+    const kv = tx.objectStore('kv');
+    const current = kv.get('session-draft');
+    current.onsuccess = () => { if (current.result?.id === session.id) kv.delete('session-draft'); };
+  }),
   saveFeedback: (session, cards, mistakes) => open().then(db => new Promise((resolve, reject) => {
     const transaction = db.transaction(STORES, 'readwrite');
     transaction.oncomplete = resolve;

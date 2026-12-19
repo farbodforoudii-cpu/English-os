@@ -1,5 +1,7 @@
 // زبان من — English OS. Open → see today's session → tap the orb → talk.
-import { db, uid, requestPersistence } from './db.js';
+import { db, uid, requestPersistence, exportLearning, restoreLearning } from './db.js';
+import { parseBackup, BACKUP_LIMIT } from './backup.js';
+import { GOALS, TASKS, chooseTask, attemptTask } from './curriculum.js';
 import { assess, ITEMS } from './assessment.js';
 import { recommend } from './recommend.js';
 import { CHARACTERS, DOMAINS, scenarioById } from './content.js';
@@ -9,18 +11,20 @@ import * as voice from './voice.js';
 import * as api from './provider.js';
 import { createOrb } from './orb.js';
 
-const APP_VERSION = 'v5';
+const APP_VERSION = 'v6';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const app = $('#app');
 
-const S = { sessions: [], cards: [], mistakes: [], settings: { minutes: 15, style: [], pass: '', fa: true, natural: false }, days: [], skip: [], orb: null };
+const S = { sessions: [], cards: [], mistakes: [], settings: { minutes: 15, style: [], pass: '', fa: true, natural: false, coach: true }, days: [], skip: [], orb: null };
 
 async function load() {
   [S.sessions, S.cards, S.mistakes] = await Promise.all([db.all('sessions'), db.all('cards'), db.all('mistakes')]);
   S.settings = { ...S.settings, ...((await db.get('settings')) || {}) };
   S.days = (await db.get('days')) || [];
-  S.assessment = await db.get('assessment');
+  [S.assessment, S.goal, S.practice, S.draft] = await Promise.all(
+    ['assessment', 'goal', 'practice', 'session-draft'].map(key => db.get(key)));
+  S.practice ||= {};
   api.setPass(S.settings.pass);
   api.setNaturalVoice(S.settings.natural);
 }
@@ -53,34 +57,39 @@ const orbSize = (k = 1) => Math.round(Math.min(220, window.innerWidth * 0.52, wi
 // ---------- Home
 function home() {
   stopSession();
-  const rec = recommend({ sessions: S.sessions, mistakes: S.mistakes, cards: S.cards, assessment: S.assessment, skip: S.skip });
+  const rec = recommend({ sessions: S.sessions, mistakes: S.mistakes, cards: S.cards, assessment: S.assessment, goal: S.goal, skip: S.skip });
   S.rec = rec;
   const due = dueCards(S.cards).length;
   const n = streak();
-  const [before, name] = splitTitle(rec.title, CHARACTERS[rec.character].name);
+  const saved = S.draft && scenarioById(S.draft.scenario);
+  const lesson = saved || scenarioById(rec.scenario);
+  const partner = CHARACTERS[lesson.who];
+  const [before, name] = splitTitle(lesson.title, partner.name);
   app.innerHTML = `
   <section class="screen home">
     <div class="top"><span>${dayLabel()}</span><span>${api.isDemo() ? '<span class="badge">Demo</span>' : n ? `${n} day${n > 1 ? 's' : ''}` : ''}</span></div>
-    <button class="orb-wrap orb-btn" id="orb" aria-label="Start talking"></button>
-    <p class="hint">Touch to start talking</p>
+    <button class="orb-wrap orb-btn" id="orb" aria-label="${S.draft ? 'Resume conversation' : 'Start talking'}"></button>
+    <p class="hint">${S.draft ? 'Resume your saved conversation' : 'Touch to start talking'}</p>
     <h1>${before}${name ? `<em>${esc(name)}</em>` : ''}</h1>
-    <p class="meta">${esc(rec.line)} · ${S.settings.minutes} minutes${rec.mode === 'listen' ? ' · listen first' : ''}</p>
-    <p class="why">${esc(rec.goal)}</p>
-    <p class="small muted">${esc(rec.why)}${rec.focus ? ` Practice focus: ${esc(rec.focus)}.` : ''}</p>
+    <p class="meta">${esc(partner.line)} · ${S.draft?.minutes || S.settings.minutes} minutes${lesson.mode === 'listen' ? ' · listen first' : ''}</p>
+    <p class="why">${esc(lesson.goal)}</p>
+    ${saved ? '' : `<p class="small muted">${esc(rec.why)}${rec.focus ? ` Practice focus: ${esc(rec.focus)}.` : ''}</p>`}
     ${S.assessment ? '' : '<button class="pill" id="assessment">Check your starting level</button>'}
     <div class="chips" role="group" aria-label="Session length">
       ${[5, 15, 30].map(m => `<button class="chip" data-min="${m}" aria-pressed="${S.settings.minutes === m}">${m} min</button>`).join('')}
     </div>
-    <div class="center links"><button class="link" id="prep">Prepare first <span class="fa-inline">· آماده‌سازی</span></button><button class="link" id="another">Something else</button></div>
+    <div class="center links"><button class="link" id="prep" ${saved ? 'disabled' : ''}>Prepare first <span class="fa-inline">· آماده‌سازی</span></button><button class="link" id="another" ${saved ? 'disabled' : ''}>Something else</button></div>
     <nav class="nav">
+      <button id="practice">Practice</button>
       <button data-go="review">Review${due ? ` <b>${due}</b>` : ''}</button>
       <button data-go="progress">Progress</button>
       <button data-go="style">My style</button>
     </nav>
   </section>`;
   mountOrb($('#orb'), orbSize()).set('idle');
-  $('#orb').onclick = () => { voice.unlock(); startSession(rec); };
+  $('#orb').onclick = () => { voice.unlock(); startSession(S.draft || rec, S.draft); };
   app.querySelectorAll('.chip').forEach(b => b.onclick = () => { S.settings.minutes = +b.dataset.min; saveSettings(); home(); });
+  $('#practice').onclick = () => practiceView();
   $('#prep').onclick = () => prepView(rec);
   if ($('#assessment')) $('#assessment').onclick = () => assessmentView();
   $('#another').onclick = () => { S.skip.push(rec.scenario); if (S.skip.length > 12) S.skip = []; home(); };
@@ -124,6 +133,76 @@ function assessmentView(answers = []) {
   });
 }
 
+function practiceView() {
+  stopSession();
+  const task = chooseTask({ goal: S.goal, progress: S.practice, level: S.rec?.level });
+  const listening = task.skill === 'Listening';
+  let assisted = false;
+  app.innerHTML = `<section class="screen">
+    <div class="top"><button id="back">‹ Back</button><span>${esc(task.skill)}</span></div>
+    <h2>Today's practice</h2>
+    <p class="card" id="practiceSource" ${listening ? 'hidden' : ''}>${esc(task.source)}</p>
+    ${listening ? '<button class="pill" id="listenExample">Play example</button> <button class="pill" id="showText">Read transcript</button>' : ''}
+    <p>${esc(task.question)}</p>
+    <div class="section">${task.options.map((text, i) => `<p><button class="pill wide" data-option="${i}" ${listening ? 'disabled' : ''}>${esc(text)}</button></p>`).join('')}</div>
+    <div id="practiceResult" role="status"></div>
+  </section>`;
+  const choices = [...app.querySelectorAll('[data-option]')];
+  const unlockChoices = () => choices.forEach(button => { button.disabled = false; });
+  $('#back').onclick = () => { voice.stopPlayback(); home(); };
+  if (listening) {
+    $('#listenExample').onclick = async () => {
+      const button = $('#listenExample');
+      voice.unlock();
+      button.disabled = true;
+      const played = await voice.speak(task.source);
+      if (!button.isConnected) return;
+      button.disabled = false;
+      if (played) unlockChoices();
+      else $('#practiceResult').textContent = 'Audio is unavailable. Read the transcript to continue.';
+    };
+    $('#showText').onclick = () => { assisted = true; $('#practiceSource').hidden = false; unlockChoices(); };
+  }
+  const result = $('#practiceResult');
+  choices.forEach(button => button.onclick = async () => {
+    choices.forEach(choice => { choice.disabled = true; });
+    if (listening) $('#showText').disabled = true;
+    const attempt = attemptTask(task, Number(button.dataset.option), assisted);
+    const previous = S.practice[task.id];
+    const progress = { ...S.practice, [task.id]: { ...attempt, first: previous?.first ||
+      (previous ? { correct: previous.correct, assisted: previous.assisted } : { correct: attempt.correct, assisted }) } };
+    try { await db.set('practice', progress); }
+    catch {
+      result.textContent = 'Could not save this answer. Try again.';
+      unlockChoices();
+      if (listening && $('#showText')) $('#showText').disabled = false;
+      return;
+    }
+    S.practice = progress;
+    result.innerHTML = `<p>${attempt.correct ? 'Correct.' : 'Try this answer: ' + esc(task.options[task.answer]) + '.'} ${esc(task.explanation)}</p>
+      <p class="small">${esc(task.transfer)}</p>
+      ${task.production === 'write' ? '<textarea class="field" id="writing" aria-label="Your practice answer" maxlength="600" rows="3"></textarea>' : ''}
+      <p><button class="pill" id="modelAnswer">${task.production === 'write' ? 'Compare with an example' : 'Show speaking example'}</button></p>
+      <div id="productionModel" hidden><p>${esc(task.model)}</p><p class="small">${esc(task.check)}</p>
+        <button class="pill" id="modelAudio">Hear the example</button></div>`;
+    if (task.production === 'write') {
+      const writing = result.querySelector('#writing'), compare = result.querySelector('#modelAnswer');
+      compare.disabled = true;
+      writing.oninput = () => { compare.disabled = !writing.value.trim(); };
+    }
+    result.querySelector('#modelAnswer').onclick = () => { result.querySelector('#productionModel').hidden = false; };
+    result.querySelector('#modelAudio').onclick = () => { voice.unlock(); voice.speak(task.model, { rate: 0.85 }); };
+  });
+}
+
+async function checkpoint(ses) {
+  if (ses.demo) return;
+  const { id, level, minutes, focus, turns } = ses;
+  const draft = { id, scenario: ses.scenario.id, level, minutes, focus, turns: turns.slice() };
+  await db.set('session-draft', draft);
+  S.draft = draft;
+}
+
 // ---------- Session
 let SES = null;
 function stopSession() {
@@ -136,11 +215,13 @@ function stopSession() {
   SES = null;
 }
 
-async function startSession(rec) {
+async function startSession(rec, draft = null) {
+  stopSession();
   const sc = scenarioById(rec.scenario), ch = CHARACTERS[sc.who];
-  SES = {
-    rec: null, ended: false, busy: false, turns: [], started: Date.now(), scenario: sc, ch,
-    level: rec.level, minutes: S.settings.minutes, system: partnerSystem({ scenario: sc.id, level: rec.level, style: S.settings.style, minutes: S.settings.minutes, focus: rec.focus }),
+  const ses = SES = {
+    demo: api.isDemo() && !draft, id: draft?.id || uid(), focus: rec.focus,
+    rec: null, ended: false, busy: false, turns: draft?.turns.slice() || [], started: Date.now(), scenario: sc, ch,
+    level: rec.level, minutes: draft?.minutes || S.settings.minutes, system: partnerSystem({ scenario: sc.id, level: rec.level, style: S.settings.style, minutes: S.settings.minutes, focus: rec.focus }),
   };
   app.innerHTML = `
   <section class="screen session">
@@ -150,8 +231,9 @@ async function startSession(rec) {
     <div class="caption"><p class="them" id="them"></p><p class="fa them-fa" id="themFa" hidden></p><p class="you" id="you" hidden></p></div>
     <div class="help" id="help" hidden></div>
     <p class="err" id="err" hidden></p>
-    <form class="type" id="typeForm" hidden><input id="typeIn" autocomplete="off" placeholder="Type instead…" enterkeyhint="send"><button class="pill" type="submit">Send</button></form>
+    <form class="type" id="typeForm" hidden><input id="typeIn" maxlength="1600" autocomplete="off" placeholder="Type instead…" enterkeyhint="send"><button class="pill" type="submit">Send</button></form>
     <div class="bar"><button class="pill" id="faBtn" aria-pressed="${S.settings.fa}">فارسی</button><button class="pill" id="helpBtn">Help me</button><button class="pill" id="kbd" aria-label="Type instead">Type</button><button class="pill solid" id="end">Finish</button></div>
+    <button class="link" id="pause">${ses.demo ? 'Back to Today' : 'Pause and exit'}</button>
   </section>`;
   const orb = mountOrb($('#orb'), orbSize(0.85));
   orb.set('think');
@@ -162,19 +244,31 @@ async function startSession(rec) {
   }, 500);
   $('#orb').onclick = onOrbTap;
   $('#end').onclick = finish;
+  $('#pause').onclick = () => { if (!ses.busy) home(); };
   $('#faBtn').onclick = () => { S.settings.fa = !S.settings.fa; saveSettings(); $('#faBtn').setAttribute('aria-pressed', S.settings.fa); showFa(); };
   $('#helpBtn').onclick = showHelp;
   $('#kbd').onclick = () => { const f = $('#typeForm'); f.hidden = !f.hidden; if (!f.hidden) $('#typeIn').focus(); };
-  $('#typeForm').onsubmit = e => { e.preventDefault(); const t = $('#typeIn').value.trim(); if (t) { $('#typeIn').value = ''; sendTurn({ text: t }); } };
+  $('#typeForm').onsubmit = e => { e.preventDefault(); const t = $('#typeIn').value.trim(); if (t && !ses.busy) sendTurn({ text: t }); };
 
-  try { await voice.openMic(); } catch (e) { showErr('Microphone is off. Allow it in Settings, or use Type.'); }
+  if (draft) {
+    const last = draft.turns.at(-1);
+    $('#them').textContent = last?.text || '';
+    ses.last = { reply: last?.text || '' };
+    orb.set('idle');
+    hint('Continue by voice or type, or finish to save your session.');
+    if (api.isDemo()) showErr('Connect the server in Settings to continue, or finish and save locally.');
+    return;
+  }
+  ses.busy = true;
   try {
-    const r = withParts(await api.open({ system: SES.system, scenario: sc.id }));
-    if (!SES || SES.ended) return;
-    SES.turns.push({ role: 'model', text: r.reply });
+    if (SES !== ses) return;
+    const r = withParts(await api.open({ system: ses.system, scenario: sc.id }));
+    if (SES !== ses) return;
+    ses.busy = false;
+    ses.turns.push({ role: 'model', text: r.reply });
     await say(r);
-    listen();
-  } catch (e) { showErr(e.message); hint('Tap the orb to try again'); orb.set('off'); SES.retryOpen = true; }
+    if (SES === ses) listen();
+  } catch (e) { if (SES === ses) { ses.busy = false; showErr(e.message); hint('Tap the orb to try again'); orb.set('off'); ses.retryOpen = rec; } }
 }
 
 const hint = t => { const h = $('#hint'); if (h) h.textContent = t; };
@@ -202,11 +296,20 @@ async function say(r) {
 async function listen() {
   if (!SES || SES.ended || SES.busy) return;
   if (!$('#typeForm').hidden && document.activeElement === $('#typeIn')) { S.orb.set('idle'); hint('Type your answer'); return; }
-  try { await voice.openMic(); } catch { S.orb.set('idle'); hint('Microphone is off · use Type'); return; }
+  const ses = SES;
+  if (ses.openingMic || ses.rec) return;
+  ses.openingMic = true;
+  try {
+    await voice.openMic();
+    if (SES !== ses) { if (!SES) voice.closeMic(); return; }
+    if (ses.busy || document.hidden || document.activeElement === $('#typeIn')) return;
+    ses.rec = voice.record({ onSpeech: () => hint('Listening… tap when you are done') });
+  } catch {
+    if (SES === ses) { S.orb.set('idle'); hint('Microphone is unavailable · use Type'); }
+    return;
+  } finally { ses.openingMic = false; }
   S.orb.set('listen', voice.micLevel);
   hint('Listening… tap when you are done');
-  const ses = SES;
-  ses.rec = voice.record({ onSpeech: () => hint('Listening… tap when you are done') });
   const res = await ses.rec.promise;
   ses.rec = null;
   if (SES !== ses || ses.ended) return;
@@ -216,6 +319,8 @@ async function listen() {
 
 async function sendTurn({ audio, mime, text }) {
   if (!SES || SES.busy) return;
+  const ses = SES;
+  if (!ses.demo && api.isDemo()) { showErr('Connect the server to continue this conversation.'); return; }
   if (SES.rec) { SES.rec.cancel(); SES.rec = null; }
   SES.busy = true;
   showErr('');
@@ -225,16 +330,20 @@ async function sendTurn({ audio, mime, text }) {
   try {
     const messages = [{ role: 'user', text: kickoff(SES.scenario.id) }, ...SES.turns];
     const r = withParts(await api.turn({ system: SES.system, messages, audio, mime, text, scenario: SES.scenario.id }));
-    if (!SES || SES.ended) return;
-    SES.busy = false;
-    if (r.empty || !r.you) { S.orb.set('idle'); hint('I didn’t catch that · tap and try again'); return; }
+    if (SES !== ses) return;
+    if (r.empty || !r.you) { ses.busy = false; S.orb.set('idle'); hint('I didn’t catch that · tap and try again'); return; }
     showYou(r.you);
-    SES.turns.push({ role: 'user', text: r.you }, { role: 'model', text: r.reply });
+    ses.turns.push({ role: 'user', text: r.you }, { role: 'model', text: r.reply });
+    if (text && $('#typeIn').value.trim() === text) $('#typeIn').value = '';
+    try { await checkpoint(ses); }
+    catch { showErr('Could not save a recovery copy. Finish to save the conversation.'); }
+    if (SES !== ses) return;
+    ses.busy = false;
     await say(r);
-    listen();
+    if (SES === ses) listen();
   } catch (e) {
-    if (!SES) return;
-    SES.busy = false;
+    if (SES !== ses) return;
+    ses.busy = false;
     showErr(e.message);
     S.orb.set('idle');
     hint('Tap the orb to try again');
@@ -273,7 +382,8 @@ function showHelp() {
 function onOrbTap() {
   voice.unlock();
   if (!SES || SES.busy) return;
-  if (SES.retryOpen) { SES.retryOpen = false; return startSession(S.rec); }
+  if (!SES.demo && api.isDemo()) { showErr('Connect the server to use voice in this conversation.'); return; }
+  if (SES.retryOpen) return startSession(SES.retryOpen);
   if (voice.isSpeaking()) { voice.stopPlayback(); return; } // say() resolves, then listen() starts
   if (SES.rec) { SES.rec.stop(); return; }
   listen();
@@ -281,6 +391,8 @@ function onOrbTap() {
 
 async function finish() {
   if (!SES) return home();
+  if (SES.busy) { showErr('Wait for the current reply before finishing.'); return; }
+  const { id, demo } = SES;
   const turns = SES.turns.slice(), sc = SES.scenario, ch = SES.ch, level = SES.level, minutes = SES.minutes;
   const said = turns.filter(t => t.role === 'user').length;
   stopSession();
@@ -289,10 +401,10 @@ async function finish() {
     <div class="orb-wrap" id="orb"></div><p class="hint">Your coach is reading the conversation…</p></section>`;
   mountOrb($('#orb'), 160).set('think');
   const now = new Date();
-  const ses = { id: uid(), at: now.toISOString(), domain: sc.domain, scenario: sc.id, character: ch.id, mode: sc.mode, level, minutes, turns, coach: null, scores: null, feedback: null, demo: api.isDemo() };
+  const ses = { id, at: now.toISOString(), domain: sc.domain, scenario: sc.id, character: ch.id, mode: sc.mode, level, minutes, turns, coach: null, scores: null, feedback: null, demo };
   if (!ses.demo) {
     while (true) {
-      try { await db.put('sessions', ses); break; }
+      try { await db.finishSession(ses); break; }
       catch {
         const retry = await new Promise(resolve => {
           app.innerHTML = '<section class="screen"><p class="err">Could not save your conversation.</p><button class="pill" id="retry">Retry save</button><button class="pill" id="discard">Return to Today</button></section>';
@@ -302,13 +414,22 @@ async function finish() {
         if (!retry) return home();
       }
     }
+    if (S.draft?.id === id) S.draft = null;
     S.sessions.push(ses);
   }
   let error = '';
-  try {
+  if (ses.demo || (S.settings.coach && !api.isDemo())) try {
     const coach = parseCoach((await api.coach({ system: COACH_SYSTEM, transcript: transcriptText(turns, ch.name) })).json);
     if (!coach) throw new Error('The coach returned incomplete feedback.');
-    if (!ses.demo) await saveFindings(ses, coach, now);
+    if (!ses.demo) {
+      const normalize = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      const learner = turns.filter(turn => turn.role === 'user').map(turn => ' ' + normalize(turn.text) + ' ');
+      coach.findings = coach.findings.filter(finding => {
+        const evidence = normalize(finding.said);
+        return evidence && learner.some(turn => turn.includes(' ' + evidence + ' '));
+      });
+      await saveFindings(ses, coach, now);
+    }
     Object.assign(ses, { coach, scores: coach.scores });
   } catch (e) { error = e.message; }
   if (!ses.demo) await markDay().catch(() => {});
@@ -323,7 +444,7 @@ async function saveFindings(ses, coach, now) {
     if (mistakes.some(m => m.key === key)) continue;
     const old = S.mistakes.find(m => m.key === key && m.domain === ses.domain);
     mistakes.push({ id: old?.id || uid(), key, word: f.key || f.better, domain: ses.domain,
-      said: f.said, better: f.better, count: (old?.count || 0) + 1, open: true, last: now.toISOString() });
+      said: f.said, better: f.better, source: ses.id, count: (old?.count || 0) + 1, open: true, last: now.toISOString() });
   }
   for (const w of coach.words) cards.push(newCard({ id: uid(), kind: 'word', front: w.meaning, back: w.word, note: w.example, fa: w.fa, domain: ses.domain, source: ses.id, now }));
   await db.saveFeedback({ ...ses, coach, scores: coach.scores }, cards, mistakes);
@@ -459,6 +580,12 @@ function progressView() {
   stopSession();
   const real = S.sessions.filter(s => !s.demo).sort((a, b) => new Date(b.at) - new Date(a.at));
   const lvl = recommend({ sessions: real, assessment: S.assessment }).level;
+  const outcomes = TASKS.map(task => S.practice[task.id]?.first || S.practice[task.id])
+    .filter(attempt => attempt && !attempt.assisted);
+  const recall = S.cards.reduce((total, card) => ({
+    attempts: total.attempts + (card.recall?.attempts || 0),
+    recalled: total.recalled + (card.recall?.recalled || 0),
+  }), { attempts: 0, recalled: 0 });
   const learned = S.cards.filter(c => c.srs && c.srs.state === 2).length;
   const byDomain = DOMAINS.filter(d => d.active).map(d => ({ d, n: real.filter(s => s.domain === d.id).length }));
   app.innerHTML = `<section class="screen">
@@ -466,6 +593,10 @@ function progressView() {
     <h2 style="margin-top:18px">Practice difficulty ${lvl} / 5</h2>
     <p class="small">${S.assessment ? `Starting check: ${S.assessment.correct} / ${ITEMS.length} correct. ${S.assessment.gaps.length ? `Topics to practice: ${esc(S.assessment.gaps.join(', '))}.` : ''}` : 'Complete the starting check for a reading and language baseline.'}</p>
     <div class="scores"><div class="score"><b>${real.length}</b><span>Sessions</span></div><div class="score"><b>${S.cards.length}</b><span>Cards</span></div><div class="score"><b>${learned}</b><span>In spaced review</span></div></div>
+    <div class="section"><p class="label">Learning outcomes</p>
+      <div class="list-row"><span>First answers with no listening transcript</span><span>${outcomes.length ? `${outcomes.filter(a => a.correct).length} / ${outcomes.length}` : '—'}</span></div>
+      <div class="list-row"><span>Delayed recall · self-rated</span><span>${recall.attempts ? `${recall.recalled} / ${recall.attempts}` : '—'}</span></div>
+    </div>
     <div class="section"><p class="label">Practice by area</p>${byDomain.map(x => `<div class="list-row"><span>${esc(x.d.name)}</span><span class="muted">${x.n}</span></div>`).join('')}</div>
     <div class="section"><p class="label">Recent sessions</p>${real.slice(0, 12).map(s => `<div class="list-row"><span>${esc(scenarioById(s.scenario)?.title || s.scenario)}<br><span class="small muted">${new Date(s.at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span></span><span class="muted">${s.scores ? Math.round((s.scores.fluency + s.scores.accuracy + s.scores.vocab) / 3 * 10) / 10 : '–'}</span></div>`).join('') || '<p class="muted small">Nothing yet.</p>'}</div>
   </section>`;
@@ -478,12 +609,22 @@ function styleView() {
   app.innerHTML = `<section class="screen">
     <div class="top"><button id="back">‹ Back</button><button id="settings">Settings</button></div>
     <h2 style="margin-top:18px">My style</h2>
+    <p><label for="goal">Practice goal</label></p>
+    <select class="field" id="goal">${Object.entries(GOALS).map(([id, label]) => `<option value="${id}" ${(S.goal || 'balanced') === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+    <p class="small" id="goalStatus" role="status"></p>
     <p class="small">Rules every character and your coach will follow. Write them in English or Persian.</p>
     <div class="section" id="rules">${S.settings.style.map((r, i) => `<div class="list-row"><span>${esc(r)}</span><button data-del="${i}">Remove</button></div>`).join('') || '<p class="muted small">No rules yet. Examples: “Challenge me more”, “Use more business idioms”, “Speak slower”.</p>'}</div>
     <form class="type" id="add" style="margin-top:18px"><input id="rule" class="field" placeholder="Add a rule…" maxlength="160"><button class="pill solid" type="submit">Add</button></form>
   </section>`;
   $('#back').onclick = home;
   $('#settings').onclick = settingsView;
+  $('#goal').onchange = async e => {
+    const goal = e.target.value, status = $('#goalStatus');
+    e.target.disabled = true;
+    try { await db.set('goal', goal); S.goal = goal; status.textContent = 'Goal saved.'; }
+    catch { e.target.value = S.goal || 'balanced'; status.textContent = 'Could not save this goal.'; }
+    finally { e.target.disabled = false; }
+  };
   app.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { S.settings.style.splice(+b.dataset.del, 1); saveSettings(); styleView(); });
   $('#add').onsubmit = e => { e.preventDefault(); const v = $('#rule').value.trim(); if (v) { S.settings.style.push(v); saveSettings(); styleView(); } };
 }
@@ -505,11 +646,22 @@ function settingsView() {
       </div>
     </div>
     <div class="section"><p class="label">Privacy</p>
-      <p class="small">Your voice is turned into text on the server and never stored. Conversations stay on this phone. Free AI services may use what you say to improve their models, so don’t share real business or personal data.</p>
+      <p class="small">Connected practice sends recent conversation text and recorded turns to the configured AI providers. Provider retention depends on their settings and terms. Keep names, client information and private business details out of your examples.</p>
+      <label><input type="checkbox" id="coachConsent" ${S.settings.coach ? 'checked' : ''}> Send recent turns for coach feedback after finishing</label>
+      <p class="small">AI requests this visit: ${api.requestCount()}. Provider steps and billing are measured separately by the providers.</p>
     </div>
-    <div class="section"><p class="label">Data</p><button class="pill" id="wipe">Delete everything on this phone</button></div>
+    <div class="section"><p class="label">Data</p><button class="pill" id="backup">Backup and restore</button> <button class="pill" id="wipe">Delete everything on this phone</button></div>
   </section>`;
   $('#back').onclick = styleView;
+  $('#backup').onclick = backupView;
+  $('#coachConsent').onchange = async e => {
+    const previous = S.settings.coach;
+    S.settings.coach = e.target.checked;
+    e.target.disabled = true;
+    try { await saveSettings(); }
+    catch { S.settings.coach = previous; e.target.checked = previous; }
+    finally { e.target.disabled = false; }
+  };
   app.querySelectorAll('[data-voice]').forEach(b => b.onclick = async () => {
     S.settings.natural = b.dataset.voice === 'natural'; api.setNaturalVoice(S.settings.natural); await saveSettings();
     app.querySelectorAll('[data-voice]').forEach(x => x.setAttribute('aria-pressed', x === b));
@@ -526,6 +678,67 @@ function settingsView() {
   $('#wipe').onclick = async () => {
     if (!confirm('Delete all sessions, cards and settings on this phone?')) return;
     await db.wipe(); location.reload();
+  };
+}
+
+function backupView() {
+  app.innerHTML = `<section class="screen">
+    <div class="top"><button id="back">‹ Back</button></div>
+    <h2>Backup and restore</h2>
+    <p class="small">The JSON includes saved conversations, reviews and assessment results. Keep it private. Server passwords, device settings and interrupted conversations are excluded.</p>
+    <button class="pill" id="export">Download backup</button>
+    <div class="section"><label for="backupFile">Choose an English OS backup</label>
+      <p><input id="backupFile" type="file" accept=".json,application/json"></p>
+      <button class="pill solid" id="restore" disabled>Restore backup</button>
+    </div>
+    <p class="small" id="backupStatus" role="status"></p>
+  </section>`;
+  $('#back').onclick = settingsView;
+  const fileInput = $('#backupFile'), button = $('#restore'), status = $('#backupStatus');
+  let backup = null, validation = 0;
+  $('#export').onclick = async () => {
+    try {
+      const json = JSON.stringify(await exportLearning());
+      const blob = new Blob([json], { type: 'application/json' });
+      if (blob.size > BACKUP_LIMIT) throw new Error('This backup exceeds the 16 MB restore limit.');
+      const url = URL.createObjectURL(blob);
+      const link = Object.assign(document.createElement('a'), { href: url, download: 'english-os-backup.json' });
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      status.textContent = 'Backup ready to save.';
+    } catch (error) { status.textContent = error.message; }
+  };
+  fileInput.onchange = async () => {
+    const current = ++validation;
+    backup = null;
+    button.disabled = true;
+    status.textContent = '';
+    const file = fileInput.files[0];
+    if (!file) return;
+    try {
+      if (file.size > BACKUP_LIMIT) throw new Error('Choose a backup smaller than 16 MB.');
+      const candidate = parseBackup(JSON.parse(await file.text()));
+      if (current !== validation) return;
+      backup = candidate;
+      status.textContent = `Ready to restore ${backup.records.sessions.length} sessions and ${backup.records.cards.length} cards. Conflicting records will stop the restore.`;
+      button.disabled = false;
+    } catch (error) { if (current === validation) status.textContent = error.message; }
+  };
+  button.onclick = async () => {
+    if (!backup) return;
+    button.disabled = true;
+    fileInput.disabled = true;
+    $('#back').disabled = true;
+    try {
+      await restoreLearning(backup);
+      await load();
+      backup = null;
+      fileInput.value = '';
+      status.textContent = 'Backup restored. Your progress is ready.';
+    } catch (error) { status.textContent = error.message; button.disabled = false; }
+    finally { fileInput.disabled = false; $('#back').disabled = false; }
   };
 }
 

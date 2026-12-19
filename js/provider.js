@@ -10,19 +10,27 @@ export const setPass = p => { pass = String(p || '').trim(); };
 export const setNaturalVoice = v => { natural = !!v; };
 export const isDemo = () => !pass;
 
-async function call(body, timeout = 45000, retry = 1) {
-  try { return await once(body, timeout); }
-  catch (e) {
-    // One quiet retry for network hiccups (mobile data, VPN switching); never for a wrong pass.
-    if (retry > 0 && !e.status) return call(body, timeout, retry - 1);
-    throw e;
+let count = 0;
+let quotaUntil = 0;
+export const requestCount = () => count;
+
+async function call(body, timeout = 45000) {
+  const active = body.action !== 'ping';
+  if (active && Date.now() < quotaUntil) throw new Error('AI quota reached. Try later or use offline practice.');
+  try { return await once(body, timeout, active); }
+  catch (error) {
+    if (error.status === 429) quotaUntil = Date.now() + 60000;
+    throw error;
   }
 }
-async function once(body, timeout) {
+async function once(body, timeout, active) {
+  const payload = JSON.stringify(body);
+  if (new Blob([payload]).size > 2 * 1024 * 1024) throw new Error('This recording is too long. Try a shorter voice turn or type instead.');
+  if (active) count++;
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeout);
   try {
-    const r = await fetch(URL_, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-lang-pass': pass }, body: JSON.stringify(body), signal: ctl.signal });
+    const r = await fetch(URL_, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-lang-pass': pass }, body: payload, signal: ctl.signal });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) throw Object.assign(new Error(d.error || r.statusText), { status: r.status });
     return d;
@@ -39,19 +47,21 @@ export const ping = () => call({ action: 'ping' }, 15000);
 export async function open({ system, scenario }) {
   if (isDemo()) return demoOpen(scenario);
   const voice = CHARACTERS[scenarioById(scenario).who].voice;
-  return call({ action: 'open', system, voice, format: 'json', speak: natural }, 30000);
+  return call({ action: 'open', system: system.slice(0, 8000), voice, format: 'json', speak: natural }, 30000);
 }
 
 // audio: base64 + mime, or text when typed.
 export async function turn({ system, messages, audio, mime, text, scenario }) {
   if (isDemo()) return demoTurn(scenario, text, messages);
   const voice = CHARACTERS[scenarioById(scenario).who].voice;
-  return call({ action: 'turn', system, messages, audio, mime, text, voice, format: 'json', speak: natural }, 45000, audio ? 0 : 1);
+  const context = messages.slice(-12).map(message => ({ ...message, text: message.text.slice(0, 1600) }));
+  // Older turns stay on the device.
+  return call({ action: 'turn', system: system.slice(0, 8000), messages: context, audio, mime, text, voice, format: 'json', speak: natural }, 60000);
 }
 
 export async function coach({ system, transcript }) {
   if (isDemo()) return { json: JSON.stringify(/prepare an Iranian/.test(system) ? DEMO_PREP : DEMO_COACH) };
-  return call({ action: 'coach', system, transcript }, 60000);
+  return call({ action: 'coach', system: system.slice(0, 8000), transcript: transcript.slice(-12000) }, 60000);
 }
 
 // ---- demo
